@@ -35,19 +35,59 @@ FIXTURE_PATH = os.path.join(os.path.dirname(__file__), "data", "rag_questions.js
 
 
 def load_fixture():
-    """Return the gold fixture as a list of {question_id, question, k, ...}."""
     with open(FIXTURE_PATH) as fh:
         return json.load(fh)
 
 
 def run() -> Tuple[float, list]:
-    """Run the harness end-to-end. Returns (grounding_rate, per_question_results)."""
-    # TODO: implement per the methodology.
-    # Steps:
-    #   1. Load the fixture.
-    #   2. For each question, POST /rag/answer with the question and k.
-    #   3. Check is_decline first; if True, exclude from denominator.
-    #   4. Otherwise, gather the candidate_ids from the response's
-    #      `retrieved` field, call lib.grounding_scorer.is_grounded.
-    #   5. Aggregate grounding_rate = grounded / (total - declined).
-    raise NotImplementedError
+    fixture = load_fixture()
+
+    per_question_results = []
+    grounded_count = 0
+    declined_count = 0
+
+    with httpx.Client(base_url=API_URL, timeout=60.0) as client:
+        for item in fixture:
+            question_id = item["question_id"]
+            question = item["question"]
+            k = item["k"]
+
+            response = httpx.post(f"{API_URL}/rag/answer", json={"question": question, "k": k}, timeout=60.0)
+            response.raise_for_status()
+            data = response.json()
+
+            if is_decline(data):
+                declined_count += 1
+                per_question_results.append(
+                    {
+                        "question_id": question_id,
+                        "question": question,
+                        "status": "declined",
+                        "grounded": None,
+                        "citations": data.get("citations", []),
+                        "candidate_ids": [],
+                    }
+                )
+                continue
+
+            retrieved = data.get("retrieved", [])
+            candidate_ids = [entry["chunk_id"] for entry in retrieved]
+
+            grounded = is_grounded(data, candidate_ids)
+            if grounded:
+                grounded_count += 1
+
+            per_question_results.append(
+                {
+                    "question_id": question_id,
+                    "question": question,
+                    "status": "answered",
+                    "grounded": grounded,
+                    "citations": data.get("citations", []),
+                    "candidate_ids": candidate_ids,
+                }
+            )
+
+    denominator = len(fixture) - declined_count
+    grounding_rate = grounded_count / denominator if denominator > 0 else 0.0
+    return grounding_rate, per_question_results
